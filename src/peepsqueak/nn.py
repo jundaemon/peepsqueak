@@ -14,14 +14,17 @@ class Module(ABC):
 
     def __init_subclass__(cls, **kwargs) -> None:
         super().__init_subclass__(**kwargs)
+        # ensure subclasses implement all abstract methods
         if not inspect.isabstract(cls):
             # register subclasses as pytrees, allows me to jit compile the forward methods
             # requires the implementation of tree_flatten and tree_unflatten methods
             jax.tree_util.register_pytree_node_class(cls)
 
+    # return properties containing pytrees and jax arrays as children and any other properties as auxiliary data
     @abstractmethod
     def tree_flatten(self) -> Any: ...
 
+    # return the subclass, using aux_data and children to repopulate properties
     @classmethod
     @abstractmethod
     def tree_unflatten(cls, aux_data: Any, children: Any) -> Any: ...
@@ -128,15 +131,3 @@ class Linear(Module):
             bf16_b = self.b.astype(jnp.bfloat16)
             return bf16_out + bf16_b
         return bf16_out
-
-
-if __name__ == "__main__":
-    model = Sequential(
-        Linear(jax.random.key(0), 10, 12),
-        Linear(jax.random.key(0), 12, 1),
-    )
-    X = jnp.arange(10)
-    z = model.forward(X)
-    print(z)
-    print(z.dtype)
-    print(model.state_dict())
