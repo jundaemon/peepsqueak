@@ -98,11 +98,15 @@ class Embedding(Module):
 
 
 class LayerNorm(Module):
-    def __init__(self, normalized_shape: tuple[int, ...], eps: float = 1e-5) -> None:
+    def __init__(
+        self, normalized_shape: int | tuple[int, ...], eps: float = 1e-5
+    ) -> None:
         """
         Stores gamma and beta in float32.
         """
 
+        if type(normalized_shape) is int:
+            normalized_shape = (normalized_shape,)
         if not normalized_shape:
             raise ValueError("LayerNorm.__init__: received an empty shape")
         if eps <= 0:
@@ -140,6 +144,54 @@ class LayerNorm(Module):
             mean = jnp.mean(f32_X, axis=(-2, -1), keepdims=True)
             std_dev = jnp.sqrt(jnp.var(f32_X, axis=(-2, -1), keepdims=True) + self.eps)
         f32_norm = (f32_X - mean) / std_dev * self.gamma + self.beta
+        bf16_norm = f32_norm.astype(jnp.bfloat16)
+        return bf16_norm
+
+
+class RMSNorm(Module):
+    def __init__(
+        self, normalized_shape: int | tuple[int, ...], eps: float | None = None
+    ) -> None:
+        """
+        Stores gamma in float32
+        """
+
+        if type(normalized_shape) is int:
+            normalized_shape = (normalized_shape,)
+        if not normalized_shape:
+            raise ValueError("RMSNorm.__init__: received an empty shape")
+        if eps is None:
+            eps = float(jnp.finfo(jnp.float32).eps)
+        if eps <= 0:
+            raise ValueError(
+                f"RMSNorm.__init__: eps should be more than 0, found {eps}"
+            )
+        self.gamma = jnp.ones(normalized_shape, dtype=jnp.float32)
+        self.eps = eps
+
+    def tree_flatten(self) -> tuple[tuple[jax.Array], float]:
+        return (self.gamma,), self.eps
+
+    @classmethod
+    def tree_unflatten(cls, aux_data: float, children: tuple[jax.Array]) -> RMSNorm:
+        obj = cls.__new__(cls)
+        obj.gamma = children[0]
+        obj.eps = aux_data
+        return obj
+
+    @jax.jit
+    def forward(self, X: jax.Array) -> jax.Array:
+        """
+        Casts inputs to float32 before computation and returns the normalized output as bfloat16.
+        """
+
+        f32_X = X.astype(jnp.float32)
+        # keepdims is needed here to ensure the calculated mean is broadcastable and broadcasts correctly to X
+        if len(self.gamma.shape) == 1:
+            rms = jnp.sqrt((f32_X**2).mean(axis=-1, keepdims=True) + self.eps)
+        else:
+            rms = jnp.sqrt((f32_X**2).mean(axis=(-2, -1), keepdims=True) + self.eps)
+        f32_norm = f32_X / rms * self.gamma
         bf16_norm = f32_norm.astype(jnp.bfloat16)
         return bf16_norm
 
