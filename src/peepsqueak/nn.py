@@ -8,10 +8,6 @@ import jax.numpy as jnp
 
 
 class Module(ABC):
-    """
-    An abstract base class for all deep neural network components.
-    """
-
     def __init_subclass__(cls, **kwargs) -> None:
         super().__init_subclass__(**kwargs)
         # ensure subclasses implement all abstract methods
@@ -21,6 +17,7 @@ class Module(ABC):
             jax.tree_util.register_pytree_node_class(cls)
 
     # return properties containing pytrees and jax arrays as children and any other properties as auxiliary data
+    # rule of thumb is to have dynamic objects that you want traced as children and static data as auxiliary data
     @abstractmethod
     def tree_flatten(self) -> Any: ...
 
@@ -30,20 +27,10 @@ class Module(ABC):
     def tree_unflatten(cls, aux_data: Any, children: Any) -> Any: ...
 
     @abstractmethod
-    def state_dict(self, prefix: str = "") -> dict[str, jax.Array]: ...
-
-    @abstractmethod
     def forward(self, X: jax.Array) -> jax.Array: ...
 
 
 class Sequential(Module):
-    """
-    A class turned pytree, for a sequence of neural network components.
-    The state dictionary and forward pass is returned or executed in the order which the modules were passed in.
-
-    Must receive more than 0 modules.
-    """
-
     def __init__(self, *args: Module) -> None:
         if not args:
             raise ValueError("Sequential.__init__: received 0 arguments")
@@ -56,14 +43,9 @@ class Sequential(Module):
     def tree_unflatten(
         cls, aux_data: None, children: tuple[tuple[Module, ...]]
     ) -> Sequential:
+        _ = aux_data
         # python evaluates indexing before unpacking
         return cls(*children[0])
-
-    def state_dict(self, prefix: str = "") -> dict[str, jax.Array]:
-        state = {}
-        for i, module in enumerate(self.modules):
-            state |= module.state_dict(prefix=f"{prefix}{i}.")
-        return state
 
     @jax.jit
     def forward(self, X: jax.Array) -> jax.Array:
@@ -73,10 +55,111 @@ class Sequential(Module):
         return out
 
 
+class Embedding(Module):
+    def __init__(
+        self, key: jax.Array, num_embeddings: int, embedding_dims: int
+    ) -> None:
+        """
+        Stores the lookup table in float32.
+        """
+
+        if num_embeddings <= 0:
+            raise ValueError(
+                f"Embedding.__init__: num_embeddings should be more than 0, found {num_embeddings}"
+            )
+        if embedding_dims <= 0:
+            raise ValueError(
+                f"Embedding.__init__: embedding_dims should be more than 0, found {embedding_dims}"
+            )
+        self.table = jax.random.normal(
+            key, shape=(num_embeddings, embedding_dims), dtype=jnp.float32
+        )
+
+    def tree_flatten(self) -> tuple[tuple[jax.Array], None]:
+        return (self.table,), None
+
+    # type signature for tree_unflatten is just the unpacking of the return types in tree_flatten
+    @classmethod
+    def tree_unflatten(cls, aux_data: None, children: tuple[jax.Array]) -> Embedding:
+        _ = aux_data
+        obj = cls.__new__(cls)
+        obj.table = children[0]
+        return obj
+
+    @jax.jit
+    def forward(self, X: jax.Array) -> jax.Array:
+        """
+        Casts the final lookup to bfloat16.
+        """
+
+        f32_lookup = self.table[X]
+        bf16_lookup = f32_lookup.astype(jnp.bfloat16)
+        return bf16_lookup
+
+
+class LayerNorm(Module):
+    def __init__(self, normalized_shape: tuple[int, ...], eps: float = 1e-5) -> None:
+        """
+        Stores gamma and beta in float32.
+        """
+
+        if not normalized_shape:
+            raise ValueError("LayerNorm.__init__: received an empty shape")
+        if eps <= 0:
+            raise ValueError(
+                f"LayerNorm.__init__: eps should be more than 0, found {eps}"
+            )
+        self.gamma = jnp.ones(normalized_shape, dtype=jnp.float32)
+        self.beta = jnp.zeros(normalized_shape, dtype=jnp.float32)
+        self.eps = eps
+
+    def tree_flatten(self) -> tuple[tuple[jax.Array, jax.Array], float]:
+        return (self.gamma, self.beta), self.eps
+
+    @classmethod
+    def tree_unflatten(
+        cls, aux_data: float, children: tuple[jax.Array, jax.Array]
+    ) -> LayerNorm:
+        obj = cls.__new__(cls)
+        obj.gamma, obj.beta = children
+        obj.eps = aux_data
+        return obj
+
+    @jax.jit
+    def forward(self, X: jax.Array) -> jax.Array:
+        """
+        Casts inputs to float32 before computation and returns the normalized output as bfloat16.
+        """
+
+        f32_X = X.astype(jnp.float32)
+        # keepdims is needed here to ensure the calculated mean and std_dev are broadcastable and broadcast correctly to X
+        if len(self.gamma.shape) == 1:
+            mean = jnp.mean(f32_X, axis=-1, keepdims=True)
+            std_dev = jnp.sqrt(jnp.var(f32_X, axis=-1, keepdims=True) + self.eps)
+        else:
+            mean = jnp.mean(f32_X, axis=(-2, -1), keepdims=True)
+            std_dev = jnp.sqrt(jnp.var(f32_X, axis=(-2, -1), keepdims=True) + self.eps)
+        f32_norm = (f32_X - mean) / std_dev * self.gamma + self.beta
+        bf16_norm = f32_norm.astype(jnp.bfloat16)
+        return bf16_norm
+
+
 class Linear(Module):
     def __init__(
         self, key: jax.Array, in_features: int, out_features: int, bias: bool = True
     ) -> None:
+        """
+        Stores weights and biases in float32.
+        """
+
+        if in_features <= 0:
+            raise ValueError(
+                f"Linear.__init__: in_features should be more than 0, found {in_features}"
+            )
+        if out_features <= 0:
+            raise ValueError(
+                f"Linear.__init__: out_features should be more than 0, found {out_features}"
+            )
         W_key, b_key = jax.random.split(key)
         # bound for Kaiming uniform distribution in fan in mode
         W_bound = math.sqrt(6 / in_features)
@@ -107,21 +190,15 @@ class Linear(Module):
     def tree_unflatten(
         cls, aux_data: None, children: tuple[jax.Array, jax.Array | None]
     ) -> Linear:
+        _ = aux_data
         obj = cls.__new__(cls)
         obj.W, obj.b = children
         return obj
 
-    def state_dict(self, prefix: str = "") -> dict[str, jax.Array]:
-        state = {f"{prefix}weight": self.W}
-        if self.b is not None:
-            state[f"{prefix}bias"] = self.b
-        return state
-
     @jax.jit
     def forward(self, X: jax.Array) -> jax.Array:
         """
-        Forward pass for the Linear class.
-        Casts weights, biases and inputs to bfloat16 before computation. Returns the output as bfloat16 as well.
+        Casts weights, biases and inputs to bfloat16 before computation. Returns the output in bfloat16 as well.
         """
 
         bf16_X = X.astype(jnp.bfloat16)
